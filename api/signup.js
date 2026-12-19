@@ -2,20 +2,78 @@ import { renderTemplate, fromAddrFor } from './_lib/emails.js';
 
 const SHEET_ID = '16TL2Bqa4gl8H5R8nQe0JvhQa2IwajeuzLvlcka8l3dI';
 
+// Registration closed after the August 2026 gathering. While it is closed nobody can reach
+// the join flow (it is `inert`), so the only real POSTs are the landing page's `interest`
+// form: anything else is a script. Flip to true if the join flow ever reopens (that also
+// brings back the applicant confirmation email).
+const REGISTRATION_OPEN = false;
+
+// Bot-prevention limits (see "Signup bot prevention" in CLAUDE.md).
+const MIN_FILL_MS = 3000;                      // a person cannot fill the form faster than this
+const MAX_FILL_MS = 365 * 24 * 60 * 60 * 1000; // anything older is not a real page load
+const MAX_LEN = { name: 200, email: 254, vow: 200, text: 10000, body: 100000 };
+const EMAIL_RE = /^[^\s@]+@[^\s@.]+(\.[^\s@.]+)+$/;
+// Fields that only exist for bot checks: stripped before anything is written or emailed.
+const CHECK_FIELDS = ['website', '_t', '_s', 'turnstileToken'];
+
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  const origin = requestOrigin(req);
+  const originOk = isAllowedOrigin(origin);
+  // CORS: the forms are same-origin, so this only matters for preview/localhost hosts.
+  // Echo the origin back only when it is ours; never a wildcard.
+  if (originOk) res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   if (req.method === 'OPTIONS') return res.status(200).end();
+
+  // GET hands the page the public Turnstile site key, only when Turnstile is fully configured.
+  if (req.method === 'GET') {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({ turnstileSiteKey: turnstileEnabled() ? process.env.TURNSTILE_SITE_KEY : null });
+  }
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
 
-  const payload = req.body || {};
+  const raw = req.body || {};
+
+  // Silent drops: answer exactly like a success so a bot has no signal it was caught, but
+  // write nothing and send nothing.
+  // The body is the exact shape of a recorded signup.
+  const drop = (why) => {
+    console.warn('Signup dropped (' + why + '):', origin || '(no origin)');
+    return res.status(200).json({ success: true, message: 'Welcome to the village.', sheet: true, email: true });
+  };
+  if (typeof raw !== 'object' || Array.isArray(raw)) return drop('bad_body');
+  if (typeof raw.website === 'string' && raw.website.trim() !== '') return drop('honeypot');
+  if (!REGISTRATION_OPEN && raw.stage !== 'interest') return drop('registration_closed');
+  if (!originOk) return drop('origin');
+  const timing = fillTiming(raw._t, raw._s);
+  if (timing === 'missing') return drop('timing');
+  // Present but too quick is answered out loud: a fast human gets told to try again.
+  if (timing === 'too_fast') return res.status(400).json({ error: 'too_fast' });
+
+  // Turnstile: off unless both keys are set (fail open); when on, a missing or failed
+  // token is refused out loud so a real person sees an error and can retry.
+  if (turnstileEnabled()) {
+    const verified = await verifyTurnstile(raw.turnstileToken, clientIp(req)).catch(err => {
+      console.error('Turnstile verify error:', err.message);
+      return false;
+    });
+    if (!verified) return res.status(403).json({ error: 'verification_failed' });
+  }
+
+  const payload = { ...raw };
+  CHECK_FIELDS.forEach(k => delete payload[k]);
   const { email, stage } = payload;
 
   // Partial saves (stage starts with 'partial') are orphan rows captured mid-flow,
   // before the user has reached the Vow moment where email is collected.
   const isPartial = typeof stage === 'string' && stage.startsWith('partial');
   if (!isPartial && !email) return res.status(400).json({ error: 'Email is required' });
+  if (email && (typeof email !== 'string' || email.length > MAX_LEN.email || !EMAIL_RE.test(email.trim()))) {
+    return res.status(400).json({ error: 'invalid_email' });
+  }
+  if (tooLong(payload)) return res.status(413).json({ error: 'too_long' });
 
   // Run Sheets write and backup email in parallel. Either succeeding is enough to
   // count as success. Email always sends (when RESEND_API_KEY is configured) so the
@@ -24,9 +82,11 @@ export default async function handler(req, res) {
     writeToSheet(payload).catch(err => ({ ok: false, reason: 'exception', error: err.message })),
     sendBackupEmail(payload).catch(err => ({ ok: false, reason: 'exception', error: err.message })),
   ];
-  // Send a warm confirmation to the applicant only on a real final submission —
-  // not partial saves, and not the post-welcome "big question" follow-up (which sends no stage).
-  if (stage === 'final' && email) {
+  // Send a warm confirmation to the applicant only on a real final submission while
+  // registration is open: not partial saves, not the post-welcome "big question" follow-up
+  // (which sends no stage), and not the post-gathering `interest` form, whose address is
+  // unverified (the team's backup email covers that one).
+  if (REGISTRATION_OPEN && stage === 'final' && email) {
     tasks.push(sendApplicantConfirmation(payload).catch(err => ({ ok: false, reason: 'exception', error: err.message })));
   }
   const [sheetResult, emailResult] = await Promise.all(tasks);
@@ -49,6 +109,74 @@ export default async function handler(req, res) {
     sheet: sheetResult,
     email: emailResult,
   });
+}
+
+// ---------- bot checks ----------
+
+// Browsers send Origin on every POST; fall back to Referer for the odd one that doesn't.
+// Scripts usually send neither, and a request with neither is refused.
+function requestOrigin(req) {
+  const h = req.headers || {};
+  if (h.origin && h.origin !== 'null') return h.origin;
+  try { return h.referer ? new URL(h.referer).origin : ''; } catch (e) { return ''; }
+}
+
+function isAllowedOrigin(origin) {
+  if (!origin) return false;
+  let u;
+  try { u = new URL(origin); } catch (e) { return false; }
+  const host = u.hostname;
+  if (u.protocol === 'https:' && (host === 'livingvillage.ca' || host === 'www.livingvillage.ca')) return true;
+  // This deployment's own preview/branch URLs (Vercel sets these per deployment).
+  const own = [process.env.VERCEL_URL, process.env.VERCEL_BRANCH_URL, process.env.VERCEL_PROJECT_PRODUCTION_URL];
+  if (u.protocol === 'https:' && own.includes(host)) return true;
+  // `vercel dev` and local static servers, never on the production deployment.
+  if (process.env.VERCEL_ENV !== 'production' && u.protocol === 'http:' && (host === 'localhost' || host === '127.0.0.1')) return true;
+  return false;
+}
+
+// `_t` = when the page rendered, `_s` = when the form was sent, both from the visitor's
+// own clock, so a wrong system clock can't push a real person under the limit.
+// Returns 'ok', 'too_fast', or 'missing' (absent, non-numeric or absurd).
+function fillTiming(t, s) {
+  if (t == null || s == null || t === '' || s === '') return 'missing';
+  const rendered = Number(t), sent = Number(s);
+  if (!Number.isFinite(rendered) || !Number.isFinite(sent)) return 'missing';
+  const elapsed = sent - rendered;
+  if (elapsed > MAX_FILL_MS) return 'missing';
+  return elapsed >= MIN_FILL_MS ? 'ok' : 'too_fast';
+}
+
+function tooLong(p) {
+  if (JSON.stringify(p).length > MAX_LEN.body) return true;
+  if (String(p.name ?? '').length > MAX_LEN.name) return true;
+  if (String(p.vow ?? '').length > MAX_LEN.vow) return true;
+  return Object.values(p).some(v => typeof v === 'string' && v.length > MAX_LEN.text);
+}
+
+function turnstileEnabled() {
+  return !!(process.env.TURNSTILE_SECRET && process.env.TURNSTILE_SITE_KEY);
+}
+
+function clientIp(req) {
+  const fwd = (req.headers || {})['x-forwarded-for'];
+  return typeof fwd === 'string' ? fwd.split(',')[0].trim() : '';
+}
+
+async function verifyTurnstile(token, ip) {
+  if (!token || typeof token !== 'string') return false;
+  const body = new URLSearchParams({ secret: process.env.TURNSTILE_SECRET, response: token });
+  if (ip) body.set('remoteip', ip);
+  const r = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+    // A hung siteverify must not hang the signup: give up after 5s and refuse (fail closed).
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!r.ok) return false;
+  const data = await r.json();
+  return data.success === true;
 }
 
 async function writeToSheet(payload) {

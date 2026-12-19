@@ -28,7 +28,8 @@ Node >= 18. `package.json` sets `"type": "module"`, so `api/*.js` files use ESM 
 1. **Appends a row to the Google Sheet** (Sheets v4 REST, OAuth refresh-token). Sheet `16TL2Bqa4gl8H5R8nQe0JvhQa2IwajeuzLvlcka8l3dI`, tab `Signups`, **25-column schema `A:Y`** (timestamp, email, name, roles, comment, amount, micro, vow, dietary, accessibility, paymentIntentId, why, pathPosition, pathNote, topicsYes/Curious/Skip, topicCoCreator, topicOther, spectrums, bravePrompt, bigQuestion, solsticeRsvp, orientation, stage).
    - **Append target is `Signups!A1` + `insertDataOption=INSERT_ROWS`** (encoded `Signups%21A1:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`; `%21`=`!`). **Do NOT revert to a wide range like `A:Y`** — Sheets' table auto-detection drifts on sparse rows and starts writing at column Y. Fixed 2026-06-04 (and the legacy column-Y rows were shifted back to A:Y).
 2. **Backup email via Resend** (`sendBackupEmail`) — human summary + raw JSON — to `RESEND_TO` from `RESEND_FROM`.
-3. **Applicant confirmation via Resend** (`sendApplicantConfirmation`) — warm "your yes is received" email — sent **only when `stage === 'final'`** (so partials and the follow-up don't trigger it); reply-to = `RESEND_TO`. Its failure never blocks the signup.
+3. **Applicant confirmation via Resend** (`sendApplicantConfirmation`) — warm "your yes is received" email — sent **only when `REGISTRATION_OPEN` (a constant at the top of `signup.js`, now `false`) and `stage === 'final'`** (so partials, the follow-up and `interest` signups never trigger it). While registration is closed it sends nothing, because the only `final` POSTs left are scripts. Reply-to = `RESEND_TO`. Its failure never blocks the signup.
+- **Bot checks run first** (see "Signup bot prevention" below); most refusals get a response identical to a real success, and nothing is written or sent.
 - **Success = Sheets OR backup-email worked** → `200`; only if *both* fail → `502`. The applicant confirmation doesn't affect success.
 
 **`api/debug.js`** — reports presence of the three Google env vars (booleans + 15-char client-id prefix). Note: it does **not** check the Resend vars.
@@ -46,3 +47,18 @@ Node >= 18. `package.json` sets `"type": "module"`, so `api/*.js` files use ESM 
 - **Post-gathering interest signups reuse this same endpoint**, tagged `stage: 'interest'` in column Y. They are deliberately not partials (so they are kept) and not `final` (so no applicant confirmation goes out); the crew still gets the backup email, subject-tagged `interest`. `mergeGroup()` in `_lib/sheet.js` turns the tag into an `interestOnly` boolean — **`every` row, not `some`**, so an attendee who also fills the form in stays an attendee. Backstage surfaces it as the `◇ interest` counts-bar chip, a pill on the person's card, a drawer badge and a CSV column.
 - The `join/index.html` payload and `signup.js`'s `rowData` array share an implicit **25-column schema (A–Y)**. Keep them in sync when adding fields, and update the sheet header row + the 25-length `rowData` together. Keep the append anchor at `A1` + `INSERT_ROWS` (see Architecture).
 - Hero/role images in `images/` are large (1–5 MB). Be mindful when adding more — there's no image pipeline.
+
+## Signup bot prevention
+
+From 18 Sep 2026 scripts POSTed straight to `/api/signup`. `api/signup.js` now screens every POST before anything is written or emailed. The checks, in brief:
+- **Closed stages**: while `REGISTRATION_OPEN` is `false`, only the landing page's `interest` form is accepted; every other stage (the closed `join/` flow included) is dropped.
+- **Honeypot**, **origin allowlist** (the live domains, this deployment's own Vercel URLs, and localhost outside production so `vercel dev` works), and **form timing** fields the pages send. Any new form posting here must send the same fields the stay form does (see `index.html`). CORS echoes only allowed origins; no more `*`.
+- **Plausibility**: malformed email and over-long fields are refused. No name heuristics: too easy to drop a real person.
+- **Turnstile (optional, off until configured)**: only when both `TURNSTILE_SECRET` and `TURNSTILE_SITE_KEY` are set. Then `GET /api/signup` hands the page the site key, the stay form shows the widget and keeps its button disabled until it passes, and a missing, failed or slow (5s) verification is refused. With either var unset it is skipped entirely. `join/` has no widget.
+
+Most refusals are silent: the response is identical to a real success, so a script learns nothing. Refusals a real person could trigger (bad email, too long, too quick, Turnstile) are answered with an error code and the stay form shows a specific message. Every silent drop logs `Signup dropped (<reason>)` in the Vercel function logs. Check-only fields are stripped before the sheet row and the backup email.
+
+**To switch Turnstile on** (Cloudflare dashboard → Turnstile → Add widget, hostnames `livingvillage.ca` + `www.livingvillage.ca`, mode Managed):
+1. In Vercel → Settings → Environment Variables, add `TURNSTILE_SITE_KEY` (the public site key) for Production.
+2. Add `TURNSTILE_SECRET` (the secret key) for Production.
+3. Redeploy production, then send one test through the stay form and check the Signups sheet.

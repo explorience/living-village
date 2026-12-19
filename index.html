@@ -584,6 +584,8 @@
         .form-message.error { display: block; background: rgba(196, 112, 75, 0.1); color: var(--terracotta); border: 1px solid var(--terracotta); }
         /* Honeypot: off-screen, never focusable, never announced. A filled value means a bot. */
         .hp { position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
+        /* Optional Cloudflare Turnstile widget: empty (no space) until the keys are set. */
+        #stay-turnstile:not(:empty) { margin-bottom: 1rem; }
 
         /* ---------- FOOTER ---------- */
         footer {
@@ -947,6 +949,7 @@
                     <label for="stay-website">Website</label>
                     <input type="text" id="stay-website" name="website" tabindex="-1" autocomplete="off">
                 </div>
+                <div id="stay-turnstile"></div>
                 <button type="submit" class="submit-btn">Keep me posted</button>
             </form>
             <div id="stay-message" class="form-message" role="status" aria-live="polite"></div>
@@ -980,6 +983,43 @@
             const nameField = document.getElementById('stay-name');
             const emailField = document.getElementById('stay-email');
             const honeypot = document.getElementById('stay-website');
+            // Render time, sent with the form so /api/signup can drop anything filled in
+            // faster than a person could (see "Signup bot prevention" in CLAUDE.md).
+            const renderedAt = Date.now();
+
+            // Cloudflare Turnstile is optional: the API only hands back a site key once both
+            // Turnstile env vars are set in Vercel. Until then this does nothing. When it is on,
+            // the button stays disabled until the widget has produced a token.
+            let turnstileWidget = null;
+            let turnstileToken = '';
+            function setToken(t) {
+                turnstileToken = t || '';
+                btn.disabled = !turnstileToken;
+            }
+            fetch('/api/signup').then(r => r.ok ? r.json() : null).then(cfg => {
+                if (!cfg || !cfg.turnstileSiteKey) return;
+                btn.disabled = true;
+                window.onStayTurnstile = function () {
+                    turnstileWidget = window.turnstile.render('#stay-turnstile', {
+                        sitekey: cfg.turnstileSiteKey,
+                        callback: setToken,
+                        'expired-callback': () => setToken(''),
+                        'error-callback': () => setToken(''),
+                    });
+                };
+                const s = document.createElement('script');
+                s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onStayTurnstile&render=explicit';
+                s.async = true;
+                document.head.appendChild(s);
+            }).catch(() => {});
+
+            // What to tell the person for each refusal the API answers out loud.
+            const ERROR_TEXT = {
+                verification_failed: 'Please complete the check above, then press the button again.',
+                invalid_email: 'That email address does not look right. Please check it and try again.',
+                too_long: 'That is longer than we can take. Please shorten your name and try again.',
+                too_fast: 'That was quick! Please wait a moment and press the button again.',
+            };
 
             function setMessage(kind, text) {
                 msg.className = 'form-message ' + kind;
@@ -1002,12 +1042,17 @@
                     emailField.focus();
                     return;
                 }
+                if (turnstileWidget !== null && !turnstileToken) {
+                    setMessage('error', ERROR_TEXT.verification_failed);
+                    return;
+                }
 
                 btn.disabled = true;
                 const originalLabel = btn.textContent;
                 btn.textContent = 'Saving\u2026';
                 setMessage('', '');
 
+                let errorCode = '';
                 try {
                     const res = await fetch('/api/signup', {
                         method: 'POST',
@@ -1016,16 +1061,32 @@
                             name: name,
                             email: email,
                             stage: 'interest',
-                            timestamp: new Date().toISOString()
+                            timestamp: new Date().toISOString(),
+                            website: honeypot.value,
+                            _t: renderedAt,
+                            _s: Date.now(),
+                            turnstileToken: turnstileWidget !== null ? turnstileToken : undefined
                         })
                     });
-                    if (!res.ok) throw new Error('server');
+                    if (!res.ok) {
+                        try { errorCode = (await res.json()).error || ''; } catch (e2) {}
+                        throw new Error('server');
+                    }
                     form.remove();
                     setMessage('success', 'Thank you. You are on the list, and we will be in touch.');
                 } catch (err) {
-                    setMessage('error', 'Something went wrong. Please try again, or email hello@journeyland.ca.');
-                    btn.disabled = false;
+                    setMessage('error', ERROR_TEXT[errorCode] || 'Something went wrong. Please try again, or email hello@journeyland.ca.');
                     btn.textContent = originalLabel;
+                    if (errorCode === 'invalid_email') emailField.focus();
+                    else if (errorCode === 'too_long') nameField.focus();
+                    // A Turnstile token is single-use, so a retry needs a fresh one; the
+                    // button re-enables when the widget hands one back.
+                    if (turnstileWidget !== null) {
+                        window.turnstile.reset(turnstileWidget);
+                        setToken('');
+                    } else {
+                        btn.disabled = false;
+                    }
                 }
             });
         })();
