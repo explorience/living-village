@@ -963,6 +963,9 @@
     <script>
         (function () {
             const STATE_KEY = 'lv-join-v2';
+            // Render time, sent with every save so /api/signup can drop anything filled in
+            // faster than a person could. Never persisted: it is per page load.
+            const RENDERED_AT = Date.now();
 
             const TOPICS = [
                 { group: 'The how of building it', items: [
@@ -1415,6 +1418,9 @@
 
                 return Object.assign({
                     timestamp: new Date().toISOString(),
+                    website: (document.getElementById('website') || {}).value || '',
+                    _t: RENDERED_AT,
+                    _s: Date.now(),
                     email: state.email,
                     name: state.name,
                     roles: state.roles,
