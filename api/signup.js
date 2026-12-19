@@ -3,15 +3,14 @@ import { renderTemplate, fromAddrFor } from './_lib/emails.js';
 const SHEET_ID = '16TL2Bqa4gl8H5R8nQe0JvhQa2IwajeuzLvlcka8l3dI';
 
 // Registration closed after the August 2026 gathering. While it is closed nobody can reach
-// the join flow (it is `inert`), so a `stage: 'final'` POST is almost certainly a script and
-// must not trigger an email to an address nobody has verified. Flip to true if the join
-// flow ever reopens.
+// the join flow (it is `inert`), so the only real POSTs are the landing page's `interest`
+// form: anything else is a script. Flip to true if the join flow ever reopens (that also
+// brings back the applicant confirmation email).
 const REGISTRATION_OPEN = false;
 
 // Bot-prevention limits (see "Signup bot prevention" in CLAUDE.md).
 const MIN_FILL_MS = 3000;                      // a person cannot fill the form faster than this
 const MAX_FILL_MS = 365 * 24 * 60 * 60 * 1000; // anything older is not a real page load
-const MIN_EPOCH_MS = Date.UTC(2025, 0, 1);     // render timestamps before this are forged
 const MAX_LEN = { name: 200, email: 254, vow: 200, text: 10000, body: 100000 };
 const EMAIL_RE = /^[^\s@]+@[^\s@.]+(\.[^\s@.]+)+$/;
 // Fields that only exist for bot checks: stripped before anything is written or emailed.
@@ -39,14 +38,19 @@ export default async function handler(req, res) {
 
   // Silent drops: answer exactly like a success so a bot has no signal it was caught, but
   // write nothing and send nothing.
+  // The body is the exact shape of a recorded signup.
   const drop = (why) => {
     console.warn('Signup dropped (' + why + '):', origin || '(no origin)');
-    return res.status(200).json({ success: true, message: 'Welcome to the village.' });
+    return res.status(200).json({ success: true, message: 'Welcome to the village.', sheet: true, email: true });
   };
   if (typeof raw !== 'object' || Array.isArray(raw)) return drop('bad_body');
   if (typeof raw.website === 'string' && raw.website.trim() !== '') return drop('honeypot');
+  if (!REGISTRATION_OPEN && raw.stage !== 'interest') return drop('registration_closed');
   if (!originOk) return drop('origin');
-  if (!filledByAPerson(raw._t, raw._s)) return drop('timing');
+  const timing = fillTiming(raw._t, raw._s);
+  if (timing === 'missing') return drop('timing');
+  // Present but too quick is answered out loud: a fast human gets told to try again.
+  if (timing === 'too_fast') return res.status(400).json({ error: 'too_fast' });
 
   // Turnstile: off unless both keys are set (fail open); when on, a missing or failed
   // token is refused out loud so a real person sees an error and can retry.
@@ -126,19 +130,21 @@ function isAllowedOrigin(origin) {
   // This deployment's own preview/branch URLs (Vercel sets these per deployment).
   const own = [process.env.VERCEL_URL, process.env.VERCEL_BRANCH_URL, process.env.VERCEL_PROJECT_PRODUCTION_URL];
   if (u.protocol === 'https:' && own.includes(host)) return true;
-  // `vercel dev` and local static servers.
-  if (u.protocol === 'http:' && (host === 'localhost' || host === '127.0.0.1')) return true;
+  // `vercel dev` and local static servers, never on the production deployment.
+  if (process.env.VERCEL_ENV !== 'production' && u.protocol === 'http:' && (host === 'localhost' || host === '127.0.0.1')) return true;
   return false;
 }
 
 // `_t` = when the page rendered, `_s` = when the form was sent, both from the visitor's
 // own clock, so a wrong system clock can't push a real person under the limit.
-function filledByAPerson(t, s) {
+// Returns 'ok', 'too_fast', or 'missing' (absent, non-numeric or absurd).
+function fillTiming(t, s) {
+  if (t == null || s == null || t === '' || s === '') return 'missing';
   const rendered = Number(t), sent = Number(s);
-  if (!Number.isFinite(rendered) || !Number.isFinite(sent)) return false;
-  if (rendered < MIN_EPOCH_MS) return false;
+  if (!Number.isFinite(rendered) || !Number.isFinite(sent)) return 'missing';
   const elapsed = sent - rendered;
-  return elapsed >= MIN_FILL_MS && elapsed <= MAX_FILL_MS;
+  if (elapsed > MAX_FILL_MS) return 'missing';
+  return elapsed >= MIN_FILL_MS ? 'ok' : 'too_fast';
 }
 
 function tooLong(p) {
@@ -165,6 +171,8 @@ async function verifyTurnstile(token, ip) {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: body.toString(),
+    // A hung siteverify must not hang the signup: give up after 5s and refuse (fail closed).
+    signal: AbortSignal.timeout(5000),
   });
   if (!r.ok) return false;
   const data = await r.json();
