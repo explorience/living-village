@@ -409,7 +409,7 @@ STEPS.forEach((step, i) => {
       '<h2>' + esc(step.title) + '</h2>' +
       (step.intro || '') +
       '<div class="qs" id="qs-' + n + '"></div>' +
-      '<div class="err" id="err-' + n + '"></div>' +
+      '<div class="err" id="err-' + n + '" role="alert"></div>' +
       '<div class="nav">' +
         '<button class="btn btn-ghost" data-go="' + (n-1) + '">Back</button>' +
         '<button class="btn" data-next="' + n + '">' + (n === STEPS.length ? 'Send it' : 'Next') + '</button>' +
@@ -427,6 +427,7 @@ function otherField(q, wrap){
   const inp = document.createElement('input');
   inp.type = 'text';
   inp.placeholder = q.other;
+  inp.setAttribute('aria-label', q.other);
   inp.value = answers[q.id + '_other'] || '';
   inp.addEventListener('input', () => { answers[q.id + '_other'] = inp.value; scheduleSave(); });
   ow.appendChild(inp); wrap.appendChild(ow);
@@ -461,6 +462,7 @@ function renderQuestion(q){
     const ta = document.createElement('textarea');
     ta.value = answers[q.id] || '';
     ta.addEventListener('input', () => { answers[q.id] = ta.value; scheduleSave(); });
+    ta.setAttribute('aria-label', q.label);
     wrap.appendChild(ta);
     return wrap;
   }
@@ -471,6 +473,7 @@ function renderQuestion(q){
     inp.autocomplete = q.type === 'email' ? 'email' : 'name';
     inp.value = answers[q.id] || '';
     inp.placeholder = q.placeholder || '';
+    inp.setAttribute('aria-label', q.label);
     inp.addEventListener('input', () => { answers[q.id] = inp.value; scheduleSave(); });
     wrap.appendChild(inp);
     return wrap;
@@ -568,6 +571,8 @@ function renderQuestion(q){
   // ---- choice: the few genuinely categorical questions -------------------
   const box = document.createElement('div');
   box.className = 'choices';
+  box.setAttribute('role', 'radiogroup');
+  box.setAttribute('aria-label', q.label);
   q.options.forEach(opt => {
     const lab = document.createElement('label');
     lab.className = 'choice';
